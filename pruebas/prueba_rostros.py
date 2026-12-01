@@ -5,7 +5,7 @@ prueba_rostros.py — P3-S3 (esquema híbrido): prueba la API que reconoce al co
 
 Uso (en la EC2 o en el PC; solo usa la librería estándar):
     python3 prueba_rostros.py                                  contra http://localhost:8080
-    python3 prueba_rostros.py --url https://jesuscotes.sytes.net
+    python3 prueba_rostros.py --url https://orbita.sytes.net
     python3 prueba_rostros.py --url ... --fotos CARPETA --cedula 1001000001
         además prueba que reconoce al conductor con 2-3 recortes reales del ESP32-CAM
         (los de capturar_esp.py). Esas fotos son datos biométricos: no se suben a GitHub.

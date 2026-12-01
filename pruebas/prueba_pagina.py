@@ -12,7 +12,7 @@ Qué revisa:
 
 Uso (en el PC o en la EC2; necesita Node.js instalado para los puntos 1 y 2):
     py pruebas/prueba_pagina.py
-    py pruebas/prueba_pagina.py --url https://jesuscotes.sytes.net
+    py pruebas/prueba_pagina.py --url https://orbita.sytes.net
 """
 
 import argparse
@@ -161,7 +161,7 @@ def probar_servidor(url):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", help="también revisar este servidor, por ejemplo https://jesuscotes.sytes.net")
+    parser.add_argument("--url", help="también revisar este servidor, por ejemplo https://orbita.sytes.net")
     args = parser.parse_args()
     with open(PAGINA, encoding="utf-8") as f:
         html = f.read()

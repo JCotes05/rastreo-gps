@@ -9,8 +9,8 @@ Sirve para probar (y mostrar en la presentación) los puntos de control, el
 retraso y el desvío sin tener que manejar. Solo usa la librería estándar.
 
 Uso (en el PC con  py  o en la EC2 con  python3):
-    py simulador_gps.py --servidor https://jesuscotes.sytes.net --envio 12
-    py simulador_gps.py --servidor https://jesuscotes.sytes.net --envio 12 --ritmo 0.6
+    py simulador_gps.py --servidor https://orbita.sytes.net --envio 12
+    py simulador_gps.py --servidor https://orbita.sytes.net --envio 12 --ritmo 0.6
     py simulador_gps.py --servidor ... --envio 12 --desvio 1.5:300:40 --parar 3:120
 
 Opciones:
@@ -120,7 +120,7 @@ def lista_de(textos, partes):
 
 def main():
     parser = argparse.ArgumentParser(description="Simula el celular de un camión que recorre la ruta de un envío.")
-    parser.add_argument("--servidor", required=True, help="por ejemplo https://jesuscotes.sytes.net")
+    parser.add_argument("--servidor", required=True, help="por ejemplo https://orbita.sytes.net")
     parser.add_argument("--envio", required=True, type=int, help="número del envío (ENV-0012 -> 12)")
     parser.add_argument("--ritmo", type=float, default=1.0)
     parser.add_argument("--parar", action="append", metavar="KM:SEG")

@@ -12,7 +12,7 @@ Cuando el camión pasa el km pedido, manda el evento en ese punto de la ruta.
 Con --ya no espera: manda todo de inmediato (ubicado en el km pedido).
 
 Uso (en el PC con  py  o en la EC2 con  python3):
-    py simulador_sensores.py --servidor https://jesuscotes.sytes.net --envio 12 --placa ZZZ123 --clave ******** \\
+    py simulador_sensores.py --servidor https://orbita.sytes.net --envio 12 --placa ZZZ123 --clave ******** \\
         --frenada 1.2 --hueco 2:1.3 --curva 2.5 --abrir 3:40
 
 Opciones:
