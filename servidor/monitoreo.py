@@ -156,6 +156,8 @@ def _procesar(cur, id_envio, id_recorrido, lat, lon, velocidad_kmh, momento):
     cur.execute("""SELECT id, estado, placa, id_recorrido, salida_real, distancia_m, duracion_s, avance_m, recorrido_m
                    FROM envios WHERE id = %s FOR UPDATE""", (id_envio,))
     envio = cur.fetchone()
+    if envio is not None and envio["estado"] in ("por_aprobar", "sin_camion"):
+        return eventos          # el conductor todavía no ha aceptado: solo se guarda la posición
     if envio is None or envio["estado"] not in ("asignado", "en_ruta", "en_destino"):
         _viajes.pop(id_envio, None)
         if id_envio not in _ignorados:

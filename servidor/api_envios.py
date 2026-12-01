@@ -15,7 +15,9 @@ Para la APP del camión (con "Authorization: Bearer <token>", salvo registro y l
   POST /api/camiones/disponibilidad   {"disponible": true|false, "lat", "lon"}
   POST /api/camiones/documentos       {"soat_vence", "tecnomecanica_vence"}  (AAAA-MM-DD)
   POST /api/camiones/ubicacion        {"lat", "lon"}  (cada minuto, mientras la app está abierta)
-  GET  /api/camiones/viaje            envío asignado o en curso (?ruta=1 incluye la línea)
+  GET  /api/camiones/viaje            oferta por aprobar, envío asignado o en curso (?ruta=1 incluye la línea)
+  POST /api/camiones/viaje/aceptar    el conductor acepta la oferta de viaje (tiene 5 min)
+  POST /api/camiones/viaje/rechazar   la rechaza ({"motivo": "..."} opcional): pasa al siguiente camión
   POST /api/camiones/viaje/finalizar  termina el viaje en curso
   POST /api/camiones/viaje/eventos    P3-S3: lote de eventos del ESP32 de sensores y su latido
                                       (ver eventos_carga.py)
@@ -28,10 +30,11 @@ Para la PÁGINA:
   GET  /api/catalogo                  configuraciones, carrocerías, tipos de carga y empaques
   GET  /api/camiones                  la flota (sin datos del dueño)
   POST /api/envios/cotizar            ruta, puntos de control y camiones candidatos
-  POST /api/envios                    crea el envío y le asigna el camión
+  POST /api/envios                    crea el envío y se lo OFRECE al camión elegido (queda 'por_aprobar')
   GET  /api/envios                    lista (?estado=activos|finalizados|todos&limite=50)
   GET  /api/envios/<id>               detalle (?ruta=0 para no traer la línea)
   POST /api/envios/<id>/cancelar      solo si el camión todavía no ha salido
+  POST /api/envios/<id>/buscar-camion nadie aceptó ('sin_camion'): lo ofrece otra vez a los candidatos
   POST /api/alertas/<id>/vista        marca una alerta como vista
   POST /api/envios/<id>/verificar-conductor   P3-S4 (operador o admin): pide reconocer al conductor ya
   GET  /api/planillas/<id_recorrido>/foto   P3-S3: foto con la que se reconoció al conductor (7 días)
@@ -97,6 +100,11 @@ ESTADOS_ABIERTOS = ("asignado", "en_ruta", "en_destino")
 UBICACION_RECIENTE_MIN = 30     # un camión sin reportar ubicación en este tiempo no se ofrece
 EMPATE_M = 2000                 # a menos de 2 km de diferencia, gana el camión más pequeño que sirva
 MAX_CANDIDATOS = 3
+
+# El conductor APRUEBA el viaje (p3s4_aprobacion.sql). Al crear el envío se le ofrece al camión
+# elegido; si lo rechaza o no responde en OFERTA_S, se le ofrece solo al siguiente candidato.
+# Si no queda ninguno, el envío queda 'sin_camion' y el operador puede buscar otra vez o cancelarlo.
+OFERTA_S = int(os.environ.get("OFERTA_S", 5 * 60))     # para probar el vencimiento: OFERTA_S=30
 
 # Retraso: aviso (amarillo) y alerta (rojo). El umbral es el mayor entre
 # un valor fijo y un porcentaje del tiempo total planeado del viaje.
@@ -516,6 +524,9 @@ def _envio_json(cur, e, con_ruta=False, para_conductor=False):
         # P3-S4: verificaciones del conductor durante el viaje (None sin p3s4_verificacion.sql).
         "verificacion": _verificacion_json(cur, e),
     }
+    datos["oferta"], historial = _oferta_json(cur, e, para_conductor)
+    if not para_conductor:
+        datos["ofertas"] = historial
     if not para_conductor:
         cur.execute(f"SELECT {COLUMNAS_CAMION} FROM camiones WHERE placa = %s", (e["placa"],))
         camion = cur.fetchone()
@@ -619,6 +630,10 @@ def cambiar_disponibilidad(p):
                             ubicacion_en = now() WHERE placa = %s RETURNING {COLUMNAS_CAMION}""",
                         (lat, lon, camion["placa"]))
         else:
+            # Si tenía una oferta esperando respuesta, cuenta como rechazada y pasa al siguiente camión.
+            envio = _envio_abierto_de(cur, camion["placa"], ("por_aprobar",), bloquear=True)
+            if envio is not None:
+                _soltar_oferta(cur, envio, camion["placa"], "rechazado", "se puso no disponible")
             cur.execute(f"""UPDATE camiones SET estado = 'no_disponible' WHERE placa = %s
                             RETURNING {COLUMNAS_CAMION}""", (camion["placa"],))
         camion = cur.fetchone()
@@ -669,9 +684,48 @@ def _envio_abierto_de(cur, placa, estados=ESTADOS_ABIERTOS, bloquear=False):
 def viaje_actual(p):
     with _bd() as cur:
         camion = _camion_autenticado(cur, p.autorizacion)
-        envio = _envio_abierto_de(cur, camion["placa"])
+        _procesar_ofertas_vencidas(cur)
+        envio = _envio_abierto_de(cur, camion["placa"], ("por_aprobar",) + ESTADOS_ABIERTOS)
         viaje = _envio_json(cur, envio, con_ruta=p.parametros.get("ruta") == "1", para_conductor=True) if envio else None
     return 200, {"viaje": viaje, "camion": _camion_json(camion, privado=True)}
+
+
+def aceptar_viaje(p):
+    """El conductor acepta la oferta: el envío y el camión pasan a 'asignado' (como antes de este cambio)."""
+    with _bd() as cur:
+        camion = _camion_autenticado(cur, p.autorizacion, bloquear=True)
+        envio = _envio_abierto_de(cur, camion["placa"], ("por_aprobar",), bloquear=True)
+        if envio is None:
+            raise ErrorAPI(409, "No tiene una oferta de viaje por aprobar: venció o la empresa la canceló.")
+        cur.execute("""SELECT id, vence_en < now() AS vencida FROM ofertas_envio
+                       WHERE id_envio = %s AND placa = %s AND respuesta IS NULL ORDER BY id DESC LIMIT 1""",
+                    (envio["id"], camion["placa"]))
+        oferta = cur.fetchone()
+        if oferta is None or oferta["vencida"]:
+            raise ErrorAPI(409, "La oferta ya venció (había 5 minutos para responder).")
+        cur.execute("UPDATE ofertas_envio SET respuesta = 'aceptado', respondido_en = now() WHERE id = %s",
+                    (oferta["id"],))
+        cur.execute("UPDATE envios SET estado = 'asignado' WHERE id = %s", (envio["id"],))
+        cur.execute(f"UPDATE camiones SET estado = 'asignado' WHERE placa = %s RETURNING {COLUMNAS_CAMION}",
+                    (camion["placa"],))
+        camion = cur.fetchone()
+        envio["estado"] = "asignado"
+        viaje = _envio_json(cur, envio, para_conductor=True)
+    print(f"[ENV-{envio['id']:04d}] {camion['placa']} aceptó el viaje.", flush=True)
+    return 200, {"viaje": viaje, "camion": _camion_json(camion, privado=True)}
+
+
+def rechazar_viaje(p):
+    """El conductor rechaza la oferta: se le ofrece al siguiente camión candidato."""
+    motivo = p.datos.get("motivo")
+    motivo = motivo.strip()[:120] if isinstance(motivo, str) and motivo.strip() else None
+    with _bd() as cur:
+        camion = _camion_autenticado(cur, p.autorizacion, bloquear=True)
+        envio = _envio_abierto_de(cur, camion["placa"], ("por_aprobar",), bloquear=True)
+        if envio is None:
+            raise ErrorAPI(409, "No tiene una oferta de viaje por aprobar: venció o la empresa la canceló.")
+        _soltar_oferta(cur, envio, camion["placa"], "rechazado", motivo)
+    return 200, {"viaje": None, "camion": _camion_json(camion, privado=True)}
 
 
 def finalizar_viaje(p):
@@ -983,6 +1037,7 @@ def _vencer_disponibilidad(cur):
 def flota(p):
     with _bd() as cur:
         _vencer_disponibilidad(cur)
+        _procesar_ofertas_vencidas(cur)
         cur.execute(f"""SELECT {COLUMNAS_CAMION} FROM camiones
                         ORDER BY CASE estado WHEN 'en_ruta' THEN 0 WHEN 'asignado' THEN 1
                                              WHEN 'disponible' THEN 2 ELSE 3 END, placa""")
@@ -1009,6 +1064,8 @@ def _motivo_descarte(c, peso, tipo):
     """Por qué un camión registrado no aparece entre los candidatos (texto para la página)."""
     if c["estado"] in ("asignado", "en_ruta"):
         return "ya tiene un viaje asignado"
+    if c.get("_oferta"):
+        return "tiene otra oferta de viaje esperando respuesta"
     if c["estado"] != "disponible":
         if c["ubicacion_en"] is None:
             return "no está disponible (nunca ha activado \"Disponible\" en la app)"
@@ -1032,11 +1089,14 @@ def _texto_tiempo(momento):
     return f"{round(minutos / 1440)} días"
 
 
-def _candidatos(cur, origen, peso, tipo):
+def _candidatos(cur, origen, peso, tipo, limite=MAX_CANDIDATOS):
     _vencer_disponibilidad(cur)
     cur.execute(f"SELECT {COLUMNAS_CAMION} FROM camiones ORDER BY placa")
     todos = cur.fetchall()
-    disponibles = [c for c in todos if c["estado"] == "disponible"]
+    ofertados = _placas_con_oferta(cur)
+    for c in todos:
+        c["_oferta"] = c["placa"] in ofertados
+    disponibles = [c for c in todos if c["estado"] == "disponible" and not c["_oferta"]]
     con_capacidad = [c for c in disponibles if c["capacidad_kg"] >= peso]
     con_carroceria = [c for c in con_capacidad if c["carroceria"] in TIPOS_CARGA[tipo][1]]
     aptos = [c for c in con_carroceria if not _documentos_vencidos(c)]
@@ -1049,7 +1109,7 @@ def _candidatos(cur, origen, peso, tipo):
         cercanos.sort(key=lambda c: (c["capacidad_kg"], c["_dist"]))
         aptos = cercanos + [c for c in aptos if c not in cercanos]
     candidatos = []
-    for i, c in enumerate(aptos[:MAX_CANDIDATOS]):
+    for i, c in enumerate(aptos[:limite] if limite else aptos):
         datos = _camion_json(c)
         datos["distancia_origen_m"] = round(c["_dist"])
         datos["recomendado"] = i == 0
@@ -1062,6 +1122,100 @@ def _candidatos(cur, origen, peso, tipo):
     resumen = {"registrados": len(todos), "disponibles": len(disponibles), "con_capacidad": len(con_capacidad),
                "con_carroceria": len(con_carroceria), "aptos": len(aptos), "descartados": descartados}
     return candidatos, resumen
+
+
+# ---------------------------------------------------------------------
+# Ofertas: el conductor aprueba el viaje
+# ---------------------------------------------------------------------
+def _placas_con_oferta(cur, excepto=None):
+    """Camiones que tienen un envío esperando su respuesta (sin contar el envío 'excepto')."""
+    cur.execute("SELECT placa FROM envios WHERE estado = 'por_aprobar' AND id <> %s", (excepto or 0,))
+    return {f["placa"] for f in cur.fetchall()}
+
+
+def _ofrecer(cur, id_envio, placa, ronda, peso, tipo):
+    """Le ofrece el envío a ese camión si todavía sirve. True si se pudo."""
+    # FOR UPDATE en el camión: todas las ofertas pasan por aquí o por crear_envio, que también lo bloquea,
+    # así dos servidores no le ofrecen dos envíos al mismo camión a la vez.
+    cur.execute(f"SELECT {COLUMNAS_CAMION} FROM camiones WHERE placa = %s FOR UPDATE", (placa,))
+    camion = cur.fetchone()
+    if camion is None or _motivo_no_apto(camion, peso, tipo) or placa in _placas_con_oferta(cur, excepto=id_envio):
+        return False
+    cur.execute("UPDATE envios SET estado = 'por_aprobar', placa = %s WHERE id = %s", (placa, id_envio))
+    cur.execute("""INSERT INTO ofertas_envio (id_envio, placa, ronda, vence_en)
+                   VALUES (%s, %s, %s, now() + %s * interval '1 second')""", (id_envio, placa, ronda, OFERTA_S))
+    print(f"[ENV-{id_envio:04d}] Se le ofreció a {placa} (ronda {ronda}).", flush=True)
+    return True
+
+
+def _ofrecer_al_siguiente(cur, envio, ronda=None):
+    """
+    Ofrece el envío (ya bloqueado con FOR UPDATE) al mejor candidato que todavía no lo haya
+    visto en esta ronda. Devuelve la placa, o None si no queda ninguno: el envío queda 'sin_camion'.
+    """
+    if ronda is None:
+        cur.execute("SELECT COALESCE(max(ronda), 1) AS r FROM ofertas_envio WHERE id_envio = %s", (envio["id"],))
+        ronda = cur.fetchone()["r"]
+    cur.execute("SELECT placa FROM ofertas_envio WHERE id_envio = %s AND ronda = %s", (envio["id"], ronda))
+    ya_vieron = {f["placa"] for f in cur.fetchall()}
+    candidatos, _ = _candidatos(cur, (envio["origen_lat"], envio["origen_lon"]), envio["peso_kg"],
+                                envio["tipo_carga"], limite=None)
+    for c in candidatos:
+        if c["placa"] not in ya_vieron and _ofrecer(cur, envio["id"], c["placa"], ronda,
+                                                     envio["peso_kg"], envio["tipo_carga"]):
+            return c["placa"]
+    cur.execute("UPDATE envios SET estado = 'sin_camion' WHERE id = %s", (envio["id"],))
+    print(f"[ENV-{envio['id']:04d}] Ningún camión aceptó: queda sin camión.", flush=True)
+    return None
+
+
+def _soltar_oferta(cur, envio, placa, respuesta, motivo=None):
+    """El camión no tomó la oferta (rechazado | vencido): se cierra y pasa al siguiente."""
+    cur.execute("""UPDATE ofertas_envio SET respuesta = %s, respondido_en = now(), motivo = %s
+                   WHERE id_envio = %s AND placa = %s AND respuesta IS NULL""",
+                (respuesta, motivo, envio["id"], placa))
+    print(f"[ENV-{envio['id']:04d}] {placa}: oferta {respuesta}" + (f" ({motivo})" if motivo else "") + ".", flush=True)
+    return _ofrecer_al_siguiente(cur, envio)
+
+
+def _procesar_ofertas_vencidas(cur):
+    """
+    Ofertas de más de OFERTA_S sin respuesta -> 'vencido' y pasan al siguiente camión.
+    No hace falta un proceso aparte: se revisa cada vez que la página o una app preguntan
+    (la página cada 10-20 s, cada app cada 15 s). SKIP LOCKED: si otro servidor ya está
+    atendiendo ese envío, se salta.
+    """
+    cur.execute("SELECT DISTINCT id_envio FROM ofertas_envio WHERE respuesta IS NULL AND vence_en < now()")
+    for fila in cur.fetchall():
+        cur.execute(f"SELECT {COLUMNAS_ENVIO} FROM envios WHERE id = %s FOR UPDATE SKIP LOCKED", (fila["id_envio"],))
+        envio = cur.fetchone()
+        if envio is None:
+            continue
+        cur.execute("""SELECT placa FROM ofertas_envio
+                       WHERE id_envio = %s AND respuesta IS NULL AND vence_en < now()""", (envio["id"],))
+        vencidas = [f["placa"] for f in cur.fetchall()]
+        if envio["estado"] == "por_aprobar" and envio["placa"] in vencidas:
+            _soltar_oferta(cur, envio, envio["placa"], "vencido", "no respondió a tiempo")
+        cur.execute("""UPDATE ofertas_envio SET respuesta = 'vencido', respondido_en = now()
+                       WHERE id_envio = %s AND respuesta IS NULL AND vence_en < now()""", (envio["id"],))
+
+
+def _oferta_json(cur, e, para_conductor):
+    """La oferta que espera respuesta (o None) y, para la página, todas las del envío."""
+    cur.execute("""SELECT placa, ronda, ofrecido_en, vence_en, respuesta, respondido_en, motivo
+                   FROM ofertas_envio WHERE id_envio = %s ORDER BY id""", (e["id"],))
+    ahora = datetime.now(timezone.utc)
+    actual, historial = None, []
+    for o in cur.fetchall():
+        if o["respuesta"] is None and e["estado"] == "por_aprobar" and o["placa"] == e["placa"]:
+            actual = {"placa": o["placa"], "ronda": o["ronda"], "ofrecido_en": _iso(o["ofrecido_en"]),
+                      "vence_en": _iso(o["vence_en"]), "plazo_s": OFERTA_S,
+                      # segundos según el reloj del servidor (el del celular puede estar corrido)
+                      "segundos_restantes": max(0, round((o["vence_en"] - ahora).total_seconds()))}
+        historial.append({"placa": o["placa"], "ronda": o["ronda"], "ofrecido_en": _iso(o["ofrecido_en"]),
+                          "vence_en": _iso(o["vence_en"]), "respuesta": o["respuesta"],
+                          "respondido_en": _iso(o["respondido_en"]), "motivo": o["motivo"]})
+    return actual, (None if para_conductor else historial)
 
 
 def _calcular_ruta(origen, destino):
@@ -1132,8 +1286,11 @@ def crear_envio(p):
         if camion is None:
             raise ErrorAPI(409, "Ese camión no existe.", "placa")
         motivo = _motivo_no_apto(camion, peso, tipo)
+        if not motivo and camion["placa"] in _placas_con_oferta(cur):
+            motivo = "tiene otra oferta de viaje esperando respuesta"
         if motivo:
-            raise ErrorAPI(409, f"No se puede asignar {camion['placa']}: {motivo}. Calcule de nuevo.", "placa")
+            raise ErrorAPI(409, f"No se le puede ofrecer a {camion['placa']}: {motivo}. Calcule de nuevo.", "placa")
+        valores["estado"] = "por_aprobar"
         columnas = ", ".join(valores)
         marcas = ", ".join(f"%({k})s" for k in valores)
         cur.execute(f"INSERT INTO envios ({columnas}) VALUES ({marcas}) RETURNING id", valores)
@@ -1142,7 +1299,10 @@ def crear_envio(p):
             (id_envio, orden, tipo, nombre, lat, lon, distancia_m, tiempo_plan_s) VALUES %s""",
             [(id_envio, x["orden"], x["tipo"], x["nombre"], x["lat"], x["lon"], x["distancia_m"],
               x["tiempo_plan_s"]) for x in puntos])
-        cur.execute("UPDATE camiones SET estado = 'asignado' WHERE placa = %s", (camion["placa"],))
+        # El camión sigue 'disponible' hasta que el conductor acepte en la app.
+        cur.execute("""INSERT INTO ofertas_envio (id_envio, placa, ronda, vence_en)
+                       VALUES (%s, %s, 1, now() + %s * interval '1 second')""", (id_envio, camion["placa"], OFERTA_S))
+        print(f"[ENV-{id_envio:04d}] Creado; se le ofreció a {camion['placa']}.", flush=True)
         cur.execute(f"SELECT {COLUMNAS_ENVIO} FROM envios WHERE id = %s", (id_envio,))
         envio = _envio_json(cur, cur.fetchone())
     if ruta.get("aviso"):
@@ -1152,7 +1312,7 @@ def crear_envio(p):
 
 def listar_envios(p):
     filtro = p.parametros.get("estado", "activos")
-    condiciones = {"activos": "estado IN ('asignado', 'en_ruta', 'en_destino')",
+    condiciones = {"activos": "estado IN ('por_aprobar', 'sin_camion', 'asignado', 'en_ruta', 'en_destino')",
                    "finalizados": "estado IN ('finalizado', 'cancelado')", "todos": "TRUE"}
     if filtro not in condiciones:
         raise ErrorAPI(400, "estado debe ser activos, finalizados o todos.", "estado")
@@ -1161,8 +1321,11 @@ def listar_envios(p):
     except ValueError:
         limite = 50
     with _bd() as cur:
+        _procesar_ofertas_vencidas(cur)
         cur.execute(f"""SELECT {COLUMNAS_ENVIO},
-                               (SELECT count(*) FROM alertas a WHERE a.id_envio = e.id AND a.fin IS NULL) AS alertas_activas
+                               (SELECT count(*) FROM alertas a WHERE a.id_envio = e.id AND a.fin IS NULL) AS alertas_activas,
+                               (SELECT o.vence_en FROM ofertas_envio o WHERE o.id_envio = e.id AND o.respuesta IS NULL
+                                ORDER BY o.id DESC LIMIT 1) AS oferta_vence
                         FROM envios e WHERE {condiciones[filtro]} ORDER BY id DESC LIMIT %s""", (limite,))
         envios = [{
             "id": e["id"], "codigo": f"ENV-{e['id']:04d}", "estado": e["estado"], "creado_en": _iso(e["creado_en"]),
@@ -1173,6 +1336,7 @@ def listar_envios(p):
             "porcentaje": min(100, round(100 * e["avance_m"] / e["distancia_m"])) if e["distancia_m"] else 0,
             "retraso_s": e["retraso_s"], "nivel_retraso": nivel_retraso(e["retraso_s"], e["duracion_s"]),
             "alertas_activas": e["alertas_activas"],
+            "oferta_vence": _iso(e["oferta_vence"]) if e["estado"] == "por_aprobar" else None,
             "salida_real": _iso(e["salida_real"]), "llegada_real": _iso(e["llegada_real"]),
         } for e in cur.fetchall()]
     return 200, {"envios": envios}
@@ -1180,6 +1344,7 @@ def listar_envios(p):
 
 def detalle_envio(p):
     with _bd() as cur:
+        _procesar_ofertas_vencidas(cur)
         cur.execute(f"SELECT {COLUMNAS_ENVIO} FROM envios WHERE id = %s", (int(p.args[0]),))
         envio = cur.fetchone()
         if envio is None:
@@ -1193,14 +1358,32 @@ def cancelar_envio(p):
         envio = cur.fetchone()
         if envio is None:
             raise ErrorAPI(404, "Ese envío no existe.")
-        if envio["estado"] != "asignado":
+        if envio["estado"] not in ("por_aprobar", "sin_camion", "asignado"):
             raise ErrorAPI(409, "Solo se puede cancelar un envío que todavía no ha salido.")
         cur.execute("UPDATE envios SET estado = 'cancelado', finalizado_en = now() WHERE id = %s", (envio["id"],))
+        cur.execute("""UPDATE ofertas_envio SET respuesta = 'cancelado', respondido_en = now()
+                       WHERE id_envio = %s AND respuesta IS NULL""", (envio["id"],))
         cur.execute("""UPDATE camiones SET estado = 'disponible'
                        WHERE placa = %s AND estado = 'asignado'""", (envio["placa"],))
         envio["estado"] = "cancelado"
         envio["finalizado_en"] = datetime.now(timezone.utc)
         return 200, {"envio": _envio_json(cur, envio)}
+
+
+def buscar_camion(p):
+    """Nadie aceptó ('sin_camion'): empieza una ronda nueva con los candidatos de ahora."""
+    with _bd() as cur:
+        cur.execute(f"SELECT {COLUMNAS_ENVIO} FROM envios WHERE id = %s FOR UPDATE", (int(p.args[0]),))
+        envio = cur.fetchone()
+        if envio is None:
+            raise ErrorAPI(404, "Ese envío no existe.")
+        if envio["estado"] != "sin_camion":
+            raise ErrorAPI(409, "Este envío no está esperando camión.")
+        cur.execute("SELECT COALESCE(max(ronda), 0) + 1 AS r FROM ofertas_envio WHERE id_envio = %s", (envio["id"],))
+        if _ofrecer_al_siguiente(cur, envio, cur.fetchone()["r"]) is None:
+            raise ErrorAPI(409, "Todavía no hay camiones disponibles que sirvan para este envío.")
+        cur.execute(f"SELECT {COLUMNAS_ENVIO} FROM envios WHERE id = %s", (envio["id"],))
+        return 200, {"envio": _envio_json(cur, cur.fetchone(), con_ruta=False)}
 
 
 def marcar_alerta_vista(p):
@@ -1273,6 +1456,8 @@ _RUTAS = [
     ("POST", r"/api/camiones/ubicacion", actualizar_ubicacion),
     ("POST", r"/api/camiones/documentos", actualizar_documentos),
     ("GET",  r"/api/camiones/viaje", viaje_actual),
+    ("POST", r"/api/camiones/viaje/aceptar", aceptar_viaje),
+    ("POST", r"/api/camiones/viaje/rechazar", rechazar_viaje),
     ("POST", r"/api/camiones/viaje/finalizar", finalizar_viaje),
     ("POST", r"/api/camiones/viaje/eventos", eventos_del_viaje),      # P3-S3
     ("POST", r"/api/camiones/conductor/identificar", identificar_conductor),   # P3-S3
@@ -1284,6 +1469,7 @@ _RUTAS = [
     ("GET",  r"/api/envios", listar_envios),
     ("GET",  r"/api/envios/(\d{1,9})", detalle_envio),
     ("POST", r"/api/envios/(\d{1,9})/cancelar", cancelar_envio),
+    ("POST", r"/api/envios/(\d{1,9})/buscar-camion", buscar_camion),
     ("POST", r"/api/envios/(\d{1,9})/verificar-conductor", pedir_verificacion),   # P3-S4
     ("POST", r"/api/alertas/(\d{1,9})/vista", marcar_alerta_vista),
     ("GET",  r"/api/planillas/(\d{1,20})/foto", foto_de_planilla),          # P3-S3

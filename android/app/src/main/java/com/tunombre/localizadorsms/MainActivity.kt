@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -140,6 +141,7 @@ class MainActivity : ComponentActivity() {
     private var sinConexion by mutableStateOf(false)
     private var cambiandoDisponibilidad by mutableStateOf(false)
     private var finalizando by mutableStateOf(false)
+    private var respondiendoOferta by mutableStateOf(false)      // aceptando o rechazando una oferta de viaje
     private var accesoCargando by mutableStateOf(false)
     private var accesoError by mutableStateOf<String?>(null)
     private var accesoCampo by mutableStateOf<String?>(null)
@@ -265,7 +267,10 @@ class MainActivity : ComponentActivity() {
                 },
                 onSinVerificar = { empezarEnvio(null, null) },
                 onCambiarPc = { cambiarComputador() },
-                avisoViaje = v?.let { "Tienes un viaje asignado (${it.codigo}). Detén esta transmisión para iniciarlo." },
+                avisoViaje = v?.let {
+                    if (it.estado == "por_aprobar") "Tienes una oferta de viaje (${it.codigo}). Detén esta transmisión para responderla."
+                    else "Tienes un viaje asignado (${it.codigo}). Detén esta transmisión para iniciarlo."
+                },
                 onVolver = if (!EstadoTransmision.activa && fase !is FaseVerificacion.EnCurso) {
                     {
                         modoLibre = false
@@ -286,7 +291,8 @@ class MainActivity : ComponentActivity() {
                 finalizando = finalizando,
                 pcNombre = pcElegido?.nombre,
                 sensoresNombre = sensoresElegido?.nombre,
-                acciones = acciones
+                acciones = acciones,
+                respondiendo = respondiendoOferta
             )
         }
         // Atrás, en la pantalla de S1, vuelve al panel del camión (si no está transmitiendo ni verificando).
@@ -336,6 +342,8 @@ class MainActivity : ComponentActivity() {
         onCambiarSensores = { cambiarSensores() },
         onCerrarSesion = { cerrarSesion() },
         onCerrarAviso = { aviso = null },
+        onAceptar = { responderOferta(aceptar = true) },
+        onRechazar = { responderOferta(aceptar = false) },
         onLlamar = { numero ->
             try {
                 startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$numero")))
@@ -542,6 +550,20 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        // Oferta nueva: el conductor tiene 5 min para aceptarla o rechazarla.
+        if (nuevo != null && nuevo.id != anterior?.id && nuevo.estado == "por_aprobar") {
+            if (yaConsulto) {
+                mostrarAviso(
+                    "¡Nueva oferta de viaje! ${nuevo.codigo}: ${nuevo.origenDireccion} → ${nuevo.destinoDireccion}",
+                    error = false
+                )
+            }
+            sonarAviso()
+            lifecycleScope.launch { latido() }      // el mapa muestra de una vez dónde está el camión
+        }
+        if (anterior != null && anterior.estado == "por_aprobar" && nuevo?.id != anterior.id) {
+            mostrarAviso("La oferta ${anterior.codigo} ya no está disponible: se acabó el tiempo o la empresa la canceló.", error = true)
+        }
         if (nuevo != null && nuevo.id != anterior?.id && nuevo.estado == "asignado") {
             if (yaConsulto) {
                 mostrarAviso(
@@ -553,6 +575,48 @@ class MainActivity : ComponentActivity() {
         }
         if (anterior != null && nuevo == null && anterior.estado == "asignado") {
             mostrarAviso("La empresa canceló el viaje ${anterior.codigo}.", error = true)
+        }
+    }
+
+    // Aceptar o rechazar la oferta de viaje.
+    private fun responderOferta(aceptar: Boolean) {
+        val t = token ?: return
+        val v = viaje ?: return
+        if (respondiendoOferta) return
+        respondiendoOferta = true
+        lifecycleScope.launch {
+            // Con el candado, una consulta en camino no puede volver a poner la oferta ya respondida.
+            val r = candado.withLock { if (aceptar) ApiOrbita.aceptar(t) else ApiOrbita.rechazar(t) }
+            respondiendoOferta = false
+            when (r) {
+                is Respuesta.Ok -> {
+                    r.json.optJSONObject("camion")?.let { actualizarCamion(it) }
+                    if (aceptar) {
+                        viaje = r.json.optJSONObject("viaje")?.let { Viaje.desde(it) }
+                        mostrarAviso("Aceptaste el viaje ${v.codigo}. Cuando estés listo, toca el botón para iniciarlo.", error = false)
+                    } else {
+                        viaje = null
+                        rutaJson = null
+                        rutaDeEnvio = null
+                        mostrarAviso("Rechazaste el viaje ${v.codigo}. Se le ofrecerá a otro camión.", error = false)
+                    }
+                }
+                is Respuesta.Error -> if (r.codigo == 401) {
+                    sesionVencida()
+                } else {
+                    mostrarAviso(r.mensaje, error = true)
+                    consultarViaje(t)
+                }
+            }
+        }
+    }
+
+    // Sonido de notificación del celular cuando llega una oferta (con la app a la vista).
+    private fun sonarAviso() {
+        try {
+            RingtoneManager.getRingtone(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))?.play()
+        } catch (e: Exception) {
+            // sin sonido no pasa nada: el aviso ya está en la pantalla
         }
     }
 

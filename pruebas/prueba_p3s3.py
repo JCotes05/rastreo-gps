@@ -89,7 +89,7 @@ def preparar_camion():
     token = r["token"]
     _, r = pedir("GET", "/api/camiones/viaje", token=token)
     viaje = r.get("viaje")
-    if viaje and viaje["estado"] == "asignado":
+    if viaje and viaje["estado"] in ("por_aprobar", "asignado"):
         pedir("POST", f"/api/envios/{viaje['id']}/cancelar", {})
     elif viaje:
         pedir("POST", "/api/camiones/viaje/finalizar", {}, token)
@@ -124,6 +124,8 @@ def main():
     if not revisar("Crea un envío Uninorte -> Buenavista para ZZZ901", estado == 201, f"{estado} {r}"):
         sys.exit(1)
     id_envio = r["envio"]["id"]
+    estado, r2 = pedir("POST", "/api/camiones/viaje/aceptar", {}, token)
+    revisar("El conductor acepta el viaje en la app", estado == 200, f"{estado} {r2}")
     revisar("El JSON del envío trae la clave \"sensores\" (p3s3.sql ejecutado)",
             isinstance(r["envio"].get("sensores"), dict), r["envio"].get("sensores"))
     _, r = pedir("GET", f"/api/envios/{id_envio}")

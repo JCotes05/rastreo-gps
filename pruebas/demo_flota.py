@@ -73,7 +73,7 @@ def preparar(placa, carroceria, configuracion, capacidad, origen):
     pedir("POST", "/api/camiones/documentos", {"soat_vence": un_ano, "tecnomecanica_vence": un_ano}, token)
     _, r = pedir("GET", "/api/camiones/viaje", token=token)
     viaje = r.get("viaje")
-    if viaje and viaje["estado"] == "asignado":
+    if viaje and viaje["estado"] in ("por_aprobar", "asignado"):
         pedir("POST", f"/api/envios/{viaje['id']}/cancelar", {})
     elif viaje:
         pedir("POST", "/api/camiones/viaje/finalizar", {}, token)
@@ -83,7 +83,7 @@ def preparar(placa, carroceria, configuracion, capacidad, origen):
     return token
 
 
-def crear_envio(placa, tipo, origen, destino, k):
+def crear_envio(placa, tipo, origen, destino, k, token):
     envio = {"cliente_nombre": "Cliente de demostración", "cliente_nit": "900123456-7",
              "origen_direccion": origen[0], "origen": {"lat": origen[1], "lon": origen[2]},
              "cargue_contacto": "Contacto de prueba", "cargue_celular": "3001000010",
@@ -95,6 +95,10 @@ def crear_envio(placa, tipo, origen, destino, k):
     estado, r = pedir("POST", "/api/envios", envio)
     if estado != 201:
         sys.exit(f"No pude crear el envío de {placa}: {estado} {r}")
+    # El conductor tiene que aceptar el viaje (aquí lo acepta solo, como si tocara "Aceptar" en la app).
+    estado, r2 = pedir("POST", "/api/camiones/viaje/aceptar", {}, token)
+    if estado != 200:
+        sys.exit(f"{placa} no pudo aceptar el viaje: {estado} {r2}")
     return r["envio"]
 
 
@@ -113,7 +117,7 @@ def main():
     procesos, tokens = [], {}
     for k, (placa, carroceria, conf, capacidad, tipo, origen, destino) in enumerate(FLOTA[:a.camiones]):
         tokens[placa] = preparar(placa, carroceria, conf, capacidad, origen)
-        e = crear_envio(placa, tipo, origen, destino, k)
+        e = crear_envio(placa, tipo, origen, destino, k, tokens[placa])
         print(f"{placa}: {e['codigo']} {origen[0]} -> {destino[0]}")
         procesos.append(subprocess.Popen(
             [sys.executable, os.path.join(AQUI, "simulador_gps.py"), "--servidor", API, "--envio", str(e["id"]),

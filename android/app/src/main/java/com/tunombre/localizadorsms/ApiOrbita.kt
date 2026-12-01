@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -71,6 +72,14 @@ object ApiOrbita {
         if (r is Respuesta.Ok && !r.json.has("viaje")) return Respuesta.Error(404, SIN_API)
         return r
     }
+
+    /** El conductor acepta la oferta de viaje (tiene 5 min). Responde el viaje ya asignado. */
+    suspend fun aceptar(token: String): Respuesta =
+        pedir("POST", "/api/camiones/viaje/aceptar", JSONObject(), token)
+
+    /** El conductor rechaza la oferta: el servidor se la ofrece al siguiente camión. */
+    suspend fun rechazar(token: String): Respuesta =
+        pedir("POST", "/api/camiones/viaje/rechazar", JSONObject(), token)
 
     suspend fun finalizar(token: String): Respuesta =
         pedir("POST", "/api/camiones/viaje/finalizar", JSONObject(), token)
@@ -285,7 +294,7 @@ data class SensoresViaje(
 data class Viaje(
     val id: Int,
     val codigo: String,
-    val estado: String,                 // asignado | en_ruta | en_destino
+    val estado: String,                 // por_aprobar | asignado | en_ruta | en_destino
     val cliente: String,
     val origenDireccion: String,
     val origenContacto: String?,
@@ -315,6 +324,7 @@ data class Viaje(
     val alertas: List<AlertaViaje>,
     val conductor: String?,
     val sensores: SensoresViaje?,       // P3-S3
+    val oferta: OfertaViaje?,           // solo mientras está 'por_aprobar'
     val json: JSONObject                // tal como llegó (el mapa lo usa entero)
 ) {
     val desvioActivo: AlertaViaje? get() = alertas.firstOrNull { it.activa && it.tipo == "desvio" }
@@ -383,10 +393,32 @@ data class Viaje(
                 },
                 conductor = j.optJSONObject("conductor")?.texto("nombre"),
                 sensores = SensoresViaje.desde(j.optJSONObject("sensores")),
+                oferta = j.optJSONObject("oferta")?.let { o ->
+                    OfertaViaje(
+                        segundosRestantes = o.entero("segundos_restantes") ?: 0,
+                        plazoS = o.entero("plazo_s") ?: 300,
+                        venceEn = o.texto("vence_en"),
+                        recibidoEn = SystemClock.elapsedRealtime()
+                    )
+                },
                 json = j
             )
         }
     }
+}
+
+/**
+ * Oferta de viaje que espera la respuesta del conductor. La cuenta regresiva usa los segundos
+ * que dijo el servidor (no la hora del celular, que puede estar corrida).
+ */
+data class OfertaViaje(
+    val segundosRestantes: Int,
+    val plazoS: Int,
+    val venceEn: String?,
+    val recibidoEn: Long                // SystemClock.elapsedRealtime() al recibirla
+) {
+    fun restantesAhora(): Int =
+        (segundosRestantes - ((SystemClock.elapsedRealtime() - recibidoEn) / 1000).toInt()).coerceAtLeast(0)
 }
 
 // ====================================================================

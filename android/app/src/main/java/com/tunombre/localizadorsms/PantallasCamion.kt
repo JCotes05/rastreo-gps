@@ -105,12 +105,14 @@ internal fun colorNivel(nivel: String?): Color = when (nivel) {
 }
 
 private fun colorEstadoViaje(estado: String): Color = when (estado) {
+    "por_aprobar" -> Ambar
     "en_ruta" -> AzulMarca
     "en_destino" -> VerdeOk
     else -> GrisAzul
 }
 
 private fun nombreEstadoViaje(estado: String): String = when (estado) {
+    "por_aprobar" -> "Por aprobar"
     "asignado" -> "Asignado"
     "en_ruta" -> "En ruta"
     "en_destino" -> "En destino"
@@ -715,7 +717,9 @@ class AccionesCamion(
     val onCambiarSensores: () -> Unit,     // P3-S3: elegir el ESP32 de sensores de la carga
     val onCerrarSesion: () -> Unit,
     val onCerrarAviso: () -> Unit,
-    val onLlamar: (String) -> Unit
+    val onLlamar: (String) -> Unit,
+    val onAceptar: () -> Unit = {},        // aceptar la oferta de viaje
+    val onRechazar: () -> Unit = {}        // rechazarla (pasa al siguiente camión)
 )
 
 @Composable
@@ -732,7 +736,8 @@ fun PantallaCamion(
     finalizando: Boolean,
     pcNombre: String?,
     sensoresNombre: String?,
-    acciones: AccionesCamion
+    acciones: AccionesCamion,
+    respondiendo: Boolean = false
 ) {
     val transmitiendoEste = viaje != null && EstadoTransmision.activa && EstadoTransmision.envioId == viaje.id
     val enCurso = viaje != null && (viaje.estado != "asignado" || transmitiendoEste)
@@ -748,6 +753,9 @@ fun PantallaCamion(
             BarraCamion(camion, sinConexion, acciones)
             when {
                 viaje == null -> ContenidoEspera(camion, aviso, avisoEsError, cambiandoDisponibilidad, acciones)
+                viaje.estado == "por_aprobar" -> ContenidoOferta(
+                    viaje, rutaJson, posicionTelefono, aviso, avisoEsError, respondiendo, acciones
+                )
                 enCurso -> ContenidoEnViaje(
                     viaje, rutaJson, posicionTelefono, fase, aviso, avisoEsError, finalizando, pcNombre, sensoresNombre, acciones
                 )
@@ -1026,6 +1034,146 @@ private fun PieServidor() {
 }
 
 // ---------------------------------------------------------------
+//  Oferta de viaje: el conductor la acepta o la rechaza (5 min)
+// ---------------------------------------------------------------
+@Composable
+private fun ContenidoOferta(
+    viaje: Viaje,
+    rutaJson: String?,
+    posicionTelefono: Pair<Double, Double>?,
+    aviso: String?,
+    avisoEsError: Boolean,
+    respondiendo: Boolean,
+    acciones: AccionesCamion
+) {
+    val viajeJson = remember(viaje) { viaje.json.toString() }
+    val oferta = viaje.oferta
+    var restantes by remember(viaje.id, oferta?.recibidoEn) { mutableIntStateOf(oferta?.restantesAhora() ?: 0) }
+    LaunchedEffect(viaje.id, oferta?.recibidoEn) {
+        while (oferta != null) {
+            restantes = oferta.restantesAhora()
+            if (restantes <= 0) break
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    var confirmarRechazo by remember { mutableStateOf(false) }
+    val plazo = (oferta?.plazoS ?: 300).coerceAtLeast(1)
+
+    MapaViaje(
+        rutaJson = rutaJson,
+        viajeJson = viajeJson,
+        camion = posicionTelefono,
+        seguirCamion = false,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(220.dp)
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (aviso != null) TarjetaAviso(aviso, avisoEsError, acciones.onCerrarAviso)
+
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Etiqueta("Nueva oferta de viaje", color = Ambar)
+            Insignia(viaje.codigo, Ambar)
+        }
+        TextoFuerte("${viaje.origenDireccion} → ${viaje.destinoDireccion}", tamano = 19.sp)
+        TextoSuave(
+            "${textoKm(viaje.distanciaM)} · ${textoDuracion(viaje.duracionS)} · ${textoMiles(viaje.pesoKg)} kg de ${viaje.cargaTipo.lowercase(Locale.ROOT)}",
+            tamano = 14.sp
+        )
+
+        TarjetaOrbita {
+            Etiqueta("Tiempo para responder")
+            TextoFuerte(
+                String.format(Locale.US, "%d:%02d", restantes / 60, restantes % 60),
+                tamano = 30.sp,
+                color = if (restantes < 60) RojoAlerta else Claro,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            LinearProgressIndicator(
+                progress = { restantes.toFloat() / plazo },
+                color = if (restantes < 60) RojoAlerta else Ambar,
+                trackColor = GrisAzul.copy(alpha = 0.25f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+            )
+            TextoSuave(
+                if (restantes > 0) "Si no respondes a tiempo, el viaje se le ofrece a otro camión."
+                else "Se acabó el tiempo: el viaje pasa a otro camión.",
+                tamano = 13.sp
+            )
+        }
+
+        BotonPrincipal(
+            texto = "Aceptar viaje",
+            cargando = respondiendo,
+            enabled = restantes > 0,
+            color = VerdeOk,
+            onClick = acciones.onAceptar
+        )
+        BotonSecundario("Rechazar", color = RojoAlerta) {
+            if (!respondiendo) confirmarRechazo = true
+        }
+
+        TarjetaParada(
+            etiqueta = "Recoger en",
+            direccion = viaje.origenDireccion,
+            persona = viaje.origenContacto,
+            celular = viaje.origenCelular,
+            nota = viaje.cargueProgramado?.let { "Cargue programado: ${fechaHoraCorta(it)}" },
+            onLlamar = acciones.onLlamar
+        )
+        TarjetaParada(
+            etiqueta = "Entregar en",
+            direccion = viaje.destinoDireccion,
+            persona = viaje.destinatario,
+            celular = viaje.destinoCelular,
+            nota = null,
+            onLlamar = acciones.onLlamar
+        )
+        TarjetaCarga(viaje)
+        PieServidor()
+    }
+
+    if (confirmarRechazo) {
+        AlertDialog(
+            onDismissRequest = { confirmarRechazo = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmarRechazo = false
+                    acciones.onRechazar()
+                }) {
+                    Text("Rechazar", fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, color = RojoAlerta)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmarRechazo = false }) {
+                    Text("Volver", fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, color = GrisAzul)
+                }
+            },
+            title = { Text("¿Rechazar el viaje ${viaje.codigo}?", fontFamily = Manrope, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Text(
+                    "Se le ofrecerá a otro camión. Tú sigues disponible para otros viajes.",
+                    fontFamily = Manrope, fontWeight = FontWeight.SemiBold, fontSize = 14.sp
+                )
+            },
+            containerColor = Oscuro,
+            titleContentColor = Claro,
+            textContentColor = Claro
+        )
+    }
+}
+
+// ---------------------------------------------------------------
 //  Viaje asignado (todavía no ha salido)
 // ---------------------------------------------------------------
 @Composable
@@ -1060,7 +1208,7 @@ private fun ContenidoViajeAsignado(
         if (aviso != null) TarjetaAviso(aviso, avisoEsError, acciones.onCerrarAviso)
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Etiqueta("Viaje asignado", color = CianMarca)
+            Etiqueta("Viaje aceptado", color = CianMarca)
             Insignia(viaje.codigo, CianMarca)
         }
         TextoFuerte("${viaje.origenDireccion} → ${viaje.destinoDireccion}", tamano = 19.sp)
