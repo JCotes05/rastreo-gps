@@ -138,6 +138,7 @@ def main():
     revisar("La flota muestra los 3 camiones de prueba", all(p in placas for p in CAMIONES), placas)
     revisar("La flota NO muestra datos del dueño", all("propietario" not in c for c in r.get("camiones", [])))
 
+    candidatos_general = []
     seccion("Cotizar: ruta, puntos de control y camión sugerido")
     estado, r = pedir("POST", "/api/envios/cotizar",
                       {"origen": UNINORTE, "destino": CENTRO, "peso_kg": 3000, "tipo_carga": "general"})
@@ -151,6 +152,7 @@ def main():
                 len(pc) >= 5 and pc[0]["tipo"] == "salida" and pc[-1]["tipo"] == "llegada", pc)
         placas = [c["placa"] for c in r.get("candidatos", [])]
         print(f"         (candidatos: {', '.join(placas) or 'ninguno'})")
+        candidatos_general = placas
         revisar("El refrigerado ZZZ902 no aparece para carga general", "ZZZ902" not in placas, placas)
         revisar("ZZZ901 y ZZZ903 aparecen como candidatos", "ZZZ901" in placas and "ZZZ903" in placas, placas)
         if "ZZZ901" in placas and "ZZZ903" in placas:
@@ -165,7 +167,7 @@ def main():
                       {"origen": UNINORTE, "destino": CENTRO, "peso_kg": 3000, "tipo_carga": "explosivos"})
     revisar("Rechaza un tipo de carga que no existe (400)", estado == 400 and r.get("campo") == "tipo_carga", f"{estado} {r}")
 
-    seccion("Crear el envío y asignar el camión")
+    seccion("Crear el envío y ofrecerlo al camión")
     manana = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT08:00")
     envio = {
         "cliente_nombre": "Cliente de prueba S.A.S.", "cliente_nit": "900123456-7",
@@ -178,20 +180,60 @@ def main():
     }
     estado, r = pedir("POST", "/api/envios", envio)
     id_envio = r.get("envio", {}).get("id")
-    if not revisar("Crea el envío asignado a ZZZ901 (201)", estado == 201 and id_envio, f"{estado} {r}"):
+    if not revisar("Crea el envío y se lo ofrece a ZZZ901 (201)", estado == 201 and id_envio, f"{estado} {r}"):
         return
     e = r["envio"]
     print(f"         ({e['codigo']}: {e['plan']['distancia_m'] / 1000:.1f} km, {len(e['puntos_control'])} puntos)")
-    revisar("El envío queda 'asignado'", e["estado"] == "asignado", e["estado"])
+    revisar("El envío queda 'por_aprobar' con la oferta a ZZZ901",
+            e["estado"] == "por_aprobar" and (e.get("oferta") or {}).get("placa") == "ZZZ901", f"{e['estado']} {e.get('oferta')}")
     revisar("La salida lleva la dirección de origen", e["puntos_control"][0]["nombre"].startswith("Universidad del Norte"),
             e["puntos_control"][0])
     estado, r = pedir("POST", "/api/envios", envio)
-    revisar("No deja asignarle otro envío al mismo camión (409)", estado == 409, f"{estado} {r}")
+    revisar("No deja ofrecerle otro envío al mismo camión mientras responde (409)", estado == 409, f"{estado} {r}")
+    estado, r = pedir("GET", "/api/camiones/yo", token=tokens["ZZZ901"])
+    revisar("ZZZ901 sigue 'disponible' mientras no acepte", r.get("camion", {}).get("estado") == "disponible", r)
+
+    seccion("El conductor aprueba el viaje")
+    estado, r = pedir("GET", "/api/camiones/viaje", token=tokens["ZZZ901"])
+    viaje = r.get("viaje") or {}
+    oferta = viaje.get("oferta") or {}
+    revisar("ZZZ901 ve la oferta con su cuenta regresiva",
+            estado == 200 and viaje.get("id") == id_envio and viaje.get("estado") == "por_aprobar"
+            and 0 < oferta.get("segundos_restantes", 0) <= oferta.get("plazo_s", 0), f"{estado} {viaje.get('estado')} {oferta}")
+    estado, r = pedir("POST", "/api/camiones/viaje/aceptar", {}, tokens["ZZZ903"])
+    revisar("ZZZ903 no puede aceptar una oferta que no es suya (409)", estado == 409, f"{estado} {r}")
+    # Rechazos en cadena: solo si los únicos candidatos son los camiones de prueba
+    # (así nunca se le ofrece el envío de prueba a un camión real).
+    if set(candidatos_general) <= {"ZZZ901", "ZZZ903"}:
+        estado, r = pedir("POST", "/api/camiones/viaje/rechazar", {"motivo": "prueba"}, tokens["ZZZ901"])
+        revisar("ZZZ901 rechaza el viaje", estado == 200 and r.get("viaje") is None, f"{estado} {r}")
+        estado, r = pedir("GET", f"/api/envios/{id_envio}?ruta=0")
+        d = r.get("envio", {})
+        revisar("Se le ofrece solo al siguiente candidato (ZZZ903)",
+                d.get("estado") == "por_aprobar" and d.get("placa") == "ZZZ903", f"{d.get('estado')} {d.get('placa')}")
+        estado, r = pedir("POST", "/api/camiones/viaje/rechazar", {}, tokens["ZZZ903"])
+        estado, r = pedir("GET", f"/api/envios/{id_envio}?ruta=0")
+        d = r.get("envio", {})
+        revisar("Si nadie más sirve, queda 'sin_camion'", d.get("estado") == "sin_camion", d.get("estado"))
+        estado, r = pedir("POST", f"/api/envios/{id_envio}/buscar-camion", {})
+        d = r.get("envio", {})
+        revisar("\"Buscar camión otra vez\" lo vuelve a ofrecer a ZZZ901 (ronda 2)",
+                estado == 200 and d.get("placa") == "ZZZ901" and (d.get("oferta") or {}).get("ronda") == 2, f"{estado} {r}")
+    else:
+        print(f"         (se salta la cadena de rechazos: hay otros camiones candidatos {candidatos_general})")
+    estado, r = pedir("POST", "/api/camiones/viaje/aceptar", {}, tokens["ZZZ901"])
+    viaje = r.get("viaje") or {}
+    revisar("ZZZ901 acepta: el viaje y el camión quedan 'asignado'",
+            estado == 200 and viaje.get("estado") == "asignado" and r.get("camion", {}).get("estado") == "asignado",
+            f"{estado} {r}")
+    estado, r = pedir("POST", "/api/camiones/viaje/aceptar", {}, tokens["ZZZ901"])
+    revisar("No deja aceptar dos veces (409)", estado == 409, f"{estado} {r}")
 
     seccion("Lo que ve la app del camión")
     estado, r = pedir("GET", "/api/camiones/viaje", token=tokens["ZZZ901"])
     viaje = r.get("viaje") or {}
-    revisar("ZZZ901 recibe su viaje", estado == 200 and viaje.get("id") == id_envio, f"{estado} {r}")
+    revisar("ZZZ901 recibe su viaje", estado == 200 and viaje.get("id") == id_envio and viaje.get("estado") == "asignado",
+            f"{estado} {r}")
     revisar("Sin ?ruta=1 no trae la línea (ahorra datos)", "ruta" not in viaje)
     estado, r = pedir("GET", "/api/camiones/viaje?ruta=1", token=tokens["ZZZ901"])
     revisar("Con ?ruta=1 trae la línea de la ruta", len((r.get("viaje") or {}).get("ruta", {}).get("puntos", [])) > 1)
@@ -211,6 +253,10 @@ def main():
     revisar("El detalle trae camión, puntos de control y la ruta",
             estado == 200 and d.get("camion", {}).get("placa") == "ZZZ901" and d.get("puntos_control")
             and len(d.get("ruta", {}).get("puntos", [])) > 1, f"{estado}")
+    ofertas = d.get("ofertas") or []
+    revisar("El detalle trae el historial de ofertas y la última es 'aceptado'",
+            ofertas and ofertas[-1]["placa"] == "ZZZ901" and ofertas[-1]["respuesta"] == "aceptado",
+            [(o["placa"], o["respuesta"]) for o in ofertas])
     estado, r = pedir("GET", f"/api/envios/{id_envio}?ruta=0")
     revisar("Con ?ruta=0 el detalle no trae la línea", estado == 200 and "ruta" not in r.get("envio", {}))
     estado, r = pedir("GET", "/api/envios/999999999")

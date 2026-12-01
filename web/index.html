@@ -508,6 +508,11 @@
     font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em; white-space: nowrap; line-height: 1.5;
   }
   .chip-asignado { background: rgba(31, 59, 92, 0.14); color: var(--medio); }
+  .chip-por_aprobar { background: rgba(242, 169, 0, 0.24); color: #7A4F00; }
+  .chip-sin_camion { background: #C62828; color: #fff; }
+  .chip-aceptado { background: rgba(15, 118, 110, 0.14); color: #0F766E; }
+  .chip-rechazado, .chip-vencido { background: rgba(198, 40, 40, 0.12); color: #C62828; }
+  .chip-esperando { background: rgba(242, 169, 0, 0.24); color: #7A4F00; }
   .chip-en_ruta { background: #1565D8; color: #fff; }
   .chip-en_destino { background: #0F766E; color: #fff; }
   .chip-finalizado, .chip-cancelado { background: rgba(43, 47, 54, 0.12); color: var(--carbon); }
@@ -1206,7 +1211,7 @@
           <div class="caja-clara" id="cotizacion-ruta" style="border-left-color:#1565D8"></div>
           <div class="sub-titulo">Camión</div>
           <div class="candidatos" id="np-candidatos"></div>
-          <button class="btn btn-principal boton-calcular" id="btn-crear-envio" style="margin-top:12px" onclick="crearEnvio()" disabled>Crear envío y asignar camión</button>
+          <button class="btn btn-principal boton-calcular" id="btn-crear-envio" style="margin-top:12px" onclick="crearEnvio()" disabled>Crear envío y ofrecerlo al camión</button>
         </div>
       </div>
 
@@ -3746,9 +3751,9 @@
   //     sigue funcionando igual.
   // =====================================================================
 
-  var NOMBRES_ESTADO = { asignado: 'Asignado', en_ruta: 'En ruta', en_destino: 'En destino',
-                         finalizado: 'Finalizado', cancelado: 'Cancelado' };
-  var COLOR_ESTADO = { asignado: '#A7B1BE', en_ruta: '#1565D8', en_destino: '#0F766E',
+  var NOMBRES_ESTADO = { por_aprobar: 'Por aprobar', sin_camion: 'Sin camión', asignado: 'Asignado', en_ruta: 'En ruta',
+                         en_destino: 'En destino', finalizado: 'Finalizado', cancelado: 'Cancelado' };
+  var COLOR_ESTADO = { por_aprobar: '#D49100', sin_camion: '#C62828', asignado: '#A7B1BE', en_ruta: '#1565D8', en_destino: '#0F766E',
                        finalizado: '#2B2F36', cancelado: '#A7B1BE' };
   var COLOR_NIVEL = { a_tiempo: '#0F766E', aviso: '#D49100', alerta: '#C62828', pendiente: '#A7B1BE' };
   var NOMBRES_CAMION = { no_disponible: 'No disponible', disponible: 'Disponible', asignado: 'Asignado', en_ruta: 'En ruta' };
@@ -4083,7 +4088,9 @@
         (e.estado === 'en_ruta' && e.nivel_retraso ? chipNivel(e.nivel_retraso, e.retraso_s) : '') +
         (e.alertas_activas ? '<span class="chip chip-alerta" title="Alertas activas">⚠ ' + e.alertas_activas + '</span>' : '') + '</div>' +
         '<div class="envio-ruta">' + htmlRutaCorta(e.origen, e.destino) + '</div>' +
-        '<div class="envio-meta"><span>🚚 ' + escaparHtml(e.placa) + '</span><span>' + escaparHtml(e.cliente) + '</span>' +
+        '<div class="envio-meta"><span>🚚 ' + (e.estado === 'sin_camion' ? 'nadie aceptó'
+          : escaparHtml(e.placa) + (e.estado === 'por_aprobar' ? ' · responde hasta las ' + horaDe(e.oferta_vence) : '')) +
+        '</span><span>' + escaparHtml(e.cliente) + '</span>' +
         '<span>' + textoDistancia(e.distancia_m) + ' · ' + textoMinutos(e.duracion_s) + '</span></div>' +
         (conAvance ? '<div class="barra-avance" title="' + e.porcentaje + ' % de la ruta"><i style="width:' + e.porcentaje + '%"></i></div>' : '');
       tarjeta.addEventListener('click', function () { abrirEnvio(e.id); });
@@ -4156,8 +4163,19 @@
   }
   function htmlAvance(e) {
     var p = e.progreso, plan = e.plan;
+    if (e.estado === 'por_aprobar') {
+      var o = e.oferta;
+      return '<div class="nota-envio">Se le ofreció a <b>' + escaparHtml(e.placa) + '</b>: el conductor tiene que aceptarlo en la app' +
+             (o ? ' antes de las <b>' + horaDe(o.vence_en) + '</b> (quedan ' + Math.max(1, Math.ceil(o.segundos_restantes / 60)) + ' min)' : '') +
+             '. Si lo rechaza o no responde, se le ofrece solo al siguiente camión.</div>';
+    }
+    if (e.estado === 'sin_camion') {
+      return '<div class="nota-envio">Ningún camión aceptó este envío. Puede buscar otra vez (se ofrece a los camiones ' +
+             'disponibles de ahora) o cancelarlo.</div>' +
+             '<button class="btn btn-principal btn-ancho solo-operador" style="margin-top:10px" onclick="buscarCamion(' + e.id + ')">Buscar camión otra vez</button>';
+    }
     if (e.estado === 'asignado') {
-      return '<div class="nota-envio">Esperando que el conductor inicie el viaje desde la app. ' +
+      return '<div class="nota-envio">El conductor aceptó. Esperando que inicie el viaje desde la app. ' +
              'Ruta planeada: <b>' + textoDistancia(plan.distancia_m) + '</b> en <b>' + textoMinutos(plan.duracion_s) + '</b>.</div>';
     }
     if (e.estado === 'cancelado') { return '<div class="nota-envio">Envío cancelado antes de salir.</div>'; }
@@ -4211,6 +4229,7 @@
       (e.alertas.length ? '<div class="sub-titulo">Alertas' + (activas ? ' activas: ' + activas : '') + '</div>' + htmlAlertas(e, true) : '') +
       htmlSensores(e, 8) +
       htmlVerificacion(e) +
+      htmlOfertas(e) +
       '<div class="sub-titulo">Puntos de control</div>' +
       '<div class="caja-clara lista-puntos">' + htmlListaPuntos(e) + '</div>' +
       '<div class="sub-titulo">Datos del envío</div>' +
@@ -4221,20 +4240,37 @@
         htmlFila('Cargue', fechaCorta(e.cargue_programado)) +
         htmlFila('Contacto', escaparHtml(e.origen.contacto) + ' · ' + escaparHtml(formatearCelular(e.origen.celular))) +
         htmlFila('Recibe', escaparHtml(e.destino.destinatario) + ' · ' + escaparHtml(formatearCelular(e.destino.celular))) +
-        htmlFila('Camión', cam ? '<b>' + escaparHtml(cam.placa) + '</b> · ' + escaparHtml(cam.configuracion_nombre) + ' · ' +
+        htmlFila('Camión', e.estado === 'sin_camion' ? '<span class="gris">Ninguno aceptó</span>' :
+                 (cam ? '<b>' + escaparHtml(cam.placa) + '</b> · ' + escaparHtml(cam.configuracion_nombre) + ' · ' +
                  escaparHtml(cam.carroceria_nombre) : escaparHtml(e.placa)) +
+                 (e.estado === 'por_aprobar' ? ' <small class="gris">por confirmar</small>' : '')) +
         htmlFila('Conductor', e.conductor ? escaparHtml(e.conductor.nombre) + ' <small class="gris">' + formatearCedula(e.conductor.cedula) + '</small>'
                  : '<span class="gris">Se verifica al iniciar el viaje</span>') +
         htmlFila('Ruta', (e.plan.fuente === 'ors-hgv' ? 'openrouteservice (camión)' : 'OSRM (carro, tiempos ×1,25)')) +
       '</div>' +
-      (e.estado === 'asignado' ? '<button class="btn btn-secundario btn-ancho solo-operador" onclick="cancelarEnvio(' + e.id + ')">Cancelar envío</button>' : '');
+      (['por_aprobar', 'sin_camion', 'asignado'].indexOf(e.estado) >= 0
+        ? '<button class="btn btn-secundario btn-ancho solo-operador" onclick="cancelarEnvio(' + e.id + ')">Cancelar envío</button>' : '');
+  }
+
+  // Ofertas del envío: a qué camiones se les ofreció y qué respondió cada conductor.
+  var NOMBRES_RESPUESTA = { aceptado: 'Aceptó', rechazado: 'Rechazó', vencido: 'No respondió', cancelado: 'Cancelada' };
+  function htmlOfertas(e) {
+    var lista = e.ofertas || [];
+    if (!lista.length) { return ''; }
+    return '<div class="sub-titulo">Ofertas al conductor</div><div class="caja-clara">' + lista.map(function (o) {
+      var resp = o.respuesta || 'esperando';
+      var chip = '<span class="chip chip-' + resp + '">' + (NOMBRES_RESPUESTA[resp] || 'Esperando') + '</span>';
+      var cuando = o.respondido_en ? horaDe(o.respondido_en) : 'hasta las ' + horaDe(o.vence_en);
+      return htmlFila(escaparHtml(o.placa), chip + ' <small class="gris">ofrecido ' + horaDe(o.ofrecido_en) + ' · ' + cuando +
+                      (o.motivo ? ' · ' + escaparHtml(o.motivo) : '') + (o.ronda > 1 ? ' · ronda ' + o.ronda : '') + '</small>');
+    }).join('') + '</div>';
   }
 
   // P3-S4: verificación del conductor durante el viaje (cada 2 min y cuando la pide un operador).
   var ORIGEN_VERIF = { inicio: 'Al iniciar', periodica: 'Automática', operador: 'Pedida' };
   function htmlVerificacion(e) {
     var v = e.verificacion;
-    if (!v || (e.estado === 'asignado' && !v.historial.length) || e.estado === 'cancelado') { return ''; }
+    if (!v || (e.estado === 'asignado' && !v.historial.length) || ['cancelado', 'por_aprobar', 'sin_camion'].indexOf(e.estado) >= 0) { return ''; }
     var estado;
     if (v.pedida_en) {
       estado = '<span class="verif-punto espera"></span><span>Verificación pedida a las ' + horaDe(v.pedida_en) +
@@ -4306,7 +4342,7 @@
           camionEnvio = L.marker(coords[coords.length - 1], { icon: iconoCamion, zIndexOffset: 500, title: e.placa }).addTo(capaEnvio);
         }
       }).catch(function (err) { console.error(err); });
-    } else if (e.estado === 'asignado' && e.camion && e.camion.ubicacion) {
+    } else if ((e.estado === 'asignado' || e.estado === 'por_aprobar') && e.camion && e.camion.ubicacion) {
       camionEnvio = L.marker([e.camion.ubicacion.lat, e.camion.ubicacion.lon], { icon: iconoCamion, zIndexOffset: 500,
                                                                                  title: e.placa + ' (ubicación del camión)' }).addTo(capaEnvio);
     }
@@ -4317,6 +4353,13 @@
       mostrarAvisoMapa('Envío cancelado');
       refrescarDetalle(false);
       actualizarInsignias();
+    }).catch(function (e) { mostrarAvisoMapa(e.message); });
+  }
+  function buscarCamion(id) {
+    pedirApi('POST', '/api/envios/' + id + '/buscar-camion', {}).then(function (r) {
+      exigir(r, 'envio');
+      mostrarAvisoMapa('Se le ofreció a ' + r.envio.placa);
+      refrescarDetalle(false);
     }).catch(function (e) { mostrarAvisoMapa(e.message); });
   }
   function marcarAlertaVista(id, ev) {
@@ -4591,14 +4634,14 @@
     boton.textContent = 'Creando el envío…';
     pedirApi('POST', '/api/envios', d).then(function (r) {
       exigir(r, 'envio');
-      mostrarAvisoMapa(r.envio.codigo + ' creado y asignado a ' + r.envio.placa);
+      mostrarAvisoMapa(r.envio.codigo + ' creado: se le ofreció a ' + r.envio.placa + ' (tiene 5 min para aceptar)');
       limpiarFormularioEnvio();
       abrirEnvio(r.envio.id);
       actualizarInsignias();
     }).catch(function (e) {
       marcarError(e.campo, e.message);
       if (e.estado === 409) { cargarFlota(false); }
-    }).then(function () { boton.disabled = !placaElegida; boton.textContent = 'Crear envío y asignar camión'; });
+    }).then(function () { boton.disabled = !placaElegida; boton.textContent = 'Crear envío y ofrecerlo al camión'; });
   }
   function limpiarFormularioEnvio() {
     Array.prototype.forEach.call(document.querySelectorAll('#envios-nuevo input[type=text], #envios-nuevo input[type=tel], #envios-nuevo input[type=number]'),
@@ -4645,7 +4688,7 @@
   setInterval(function () {
     if (document.hidden || modoActual !== 'envios') { return; }
     if (vistaEnvios === 'detalle' && envioAbierto && envioAbierto.datos &&
-        ['asignado', 'en_ruta', 'en_destino'].indexOf(envioAbierto.datos.estado) >= 0) { refrescarDetalle(false); }
+        ['por_aprobar', 'sin_camion', 'asignado', 'en_ruta', 'en_destino'].indexOf(envioAbierto.datos.estado) >= 0) { refrescarDetalle(false); }
     else if (vistaEnvios === 'lista') { cargarListaEnvios(true); cargarFlota(false); }
   }, 10000);
   setInterval(actualizarInsignias, 20000);
