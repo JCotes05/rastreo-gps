@@ -62,7 +62,7 @@ object Config {
 
     // P3-S2: API de la página (registro del camión, disponibilidad y viajes).
     // Todas las instancias comparten la misma base de datos, así que sirve cualquiera.
-    const val URL_API = "https://jesuscotes.sytes.net"
+    const val URL_API = "https://orbita.sytes.net"
     const val CONSULTA_VIAJE_MS = 15_000L   // cada cuánto se pregunta si hay viaje / cómo va
     const val LATIDO_MS = 60_000L           // cada cuánto se avisa la ubicación mientras está disponible
     // P3-S4: durante el viaje, cada cuánto se pregunta al servidor si toca verificar al conductor
